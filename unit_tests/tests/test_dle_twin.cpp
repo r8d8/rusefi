@@ -2,8 +2,11 @@
 
 #include "dle_twin.h"
 #include "thermistor_func.h"
+#include "functional_sensor.h"
 #include "defaults.h"
 #include "hellen_meta.h"
+#include "init.h"
+#include "map_averaging.h"
 
 #include "can_msg_tx.h"
 #include "trip_odometer.h"
@@ -176,6 +179,59 @@ TEST(DleTwin, dle60UaefiPins) {
 	EXPECT_EQ(EFI_ADC_NONE, engineConfiguration->map.sensor.hwChannel);
 	EXPECT_EQ(EFI_ADC_NONE, engineConfiguration->throttlePedalPositionAdcChannel);
 	EXPECT_EQ(EFI_ADC_NONE, engineConfiguration->throttlePedalPositionSecondAdcChannel);
+}
+
+// The injector's flow against its reference, at a barometric and a manifold pressure (none: no MAP)
+static float dleInjectorFlowRatio(float baroKpa, std::optional<float> mapKpa) {
+	Sensor::setMockValue(SensorType::BarometricPressure, baroKpa);
+	if (mapKpa) {
+		Sensor::setMockValue(SensorType::Map, *mapKpa);
+	} else {
+		Sensor::setInvalidMockValue(SensorType::Map);
+	}
+	return engine->module<InjectorModelPrimary>().unmock().getInjectorFlowRatio();
+}
+
+/**
+ * The DLE-60's manifold pressure (clearwater HZ-70: stage 1.0's intake keeps a MAP port after the
+ * butterfly). The preset leaves uaEFI's MAP input (D9) off with rusEFI's default curve and limits, and
+ * the injector's pressure compensation to the board: rusEFI's default, none, here and on the HITL
+ * Nucleo; uaEFI's board defaults choose "Fixed rail pressure", which without a MAP takes the manifold
+ * at 101.325 kPa.
+ */
+TEST(DleTwin, dle60ManifoldPressure) {
+	EngineTestHelper eth(engine_type_e::DLE_60_TWIN);
+	setUaefiBoardPinDefaults();
+	setDle60Twin();
+	setDleTwinUaefiPins();
+	setDle60TwinUaefiPins();
+
+	EXPECT_EQ(EFI_ADC_NONE, engineConfiguration->map.sensor.hwChannel);
+	EXPECT_EQ(MT_MPX4250, engineConfiguration->map.sensor.type);
+	EXPECT_NEAR(5, engineConfiguration->mapErrorDetectionTooLow, EPS4D);
+	EXPECT_NEAR(410, engineConfiguration->mapErrorDetectionTooHigh, EPS4D);
+	// The live barometer is the board's (U107), not the MAP at start-up
+	EXPECT_FALSE(engineConfiguration->useFixedBaroCorrFromMap);
+
+	initMap();
+	EXPECT_FALSE(Sensor::hasSensor(SensorType::Map));
+
+	EXPECT_EQ(ICM_None, engineConfiguration->injectorCompensationMode);
+	EXPECT_NEAR(300, engineConfiguration->fuelReferencePressure, EPS4D);
+	// At 2000 m at full throttle and at sea level with the throttle closed: the reference flow
+	EXPECT_NEAR(1, dleInjectorFlowRatio(79.5f, 79.5f), EPS4D);
+	EXPECT_NEAR(1, dleInjectorFlowRatio(101.325f, 30), EPS4D);
+	EXPECT_NEAR(1, dleInjectorFlowRatio(79.5f, std::nullopt), EPS4D);
+}
+
+// The DLE-120 has no MAP: uaEFI's input stays off
+TEST(DleTwin, dle120UaefiHasNoManifoldPressure) {
+	EngineTestHelper eth(engine_type_e::DLE_120_TWIN);
+	setUaefiBoardPinDefaults();
+	setDle120Twin();
+	setDleTwinUaefiPins();
+
+	EXPECT_EQ(EFI_ADC_NONE, engineConfiguration->map.sensor.hwChannel);
 }
 
 // The presets leave pins to the board; give the test an injector and a coil
