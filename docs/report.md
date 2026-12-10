@@ -2134,3 +2134,59 @@ unit-test build, the simulator, the other boards (CI on the push), hardware.
 Open: the reflash of the HITL bench and of the aircraft ECUs, then their tunes by hand (the user's
 call; flash the complete image, `bin/compile.sh <meta-info> bin`, on OpenBLT boards); a HITL pass
 with the merged image; push (the user's OK).
+
+## 2026-12-10 - DLE-60 preset: a Bosch PST 1 MAP sensor on uaEFI's D9
+
+Decision (the user, 2026-12-10, in clearwater HCU's session): stage 1.0 reads manifold pressure with a Bosch
+PST 1 (Pressure Sensor Combined, order number 0 261 230 333, DS-S3-TF) on a hose from the manifold's port after
+the butterfly (clearwater HZ-70; bench BOM rows 12.5 / 12.6). Bosch Motorsport's data: 10 - 115 kPa absolute,
+0.4 - 4.65 V ratiometric on 5 V (4048 mV/bar, -4.76 mV offset), +-1.6 kPa between 10 and 85 C, 1 ms, 5 bar
+maximum; Bosch Compact 4-pin, 1 ground, 2 NTC, 3 +5 V, 4 pressure. rusEFI's built-in Bosch types are 2.5 and
+3 bar, so the preset sets the custom curve.
+
+Alpha-N still sets the load. The MAP feeds the injector's pressure compensation, the logs and the verbose CAN
+`map`, which the HCU forwards as DroneCAN ICE `intake_manifold_pressure_kpa` (NaN while rusEFI sends 0). A leak
+after the butterfly reads as a high MAP for the throttle and rpm.
+
+Found on the way: uaEFI's board defaults (`board_configuration.cpp`) choose `ICM_FixedRailPressure`, and the DLE
+presets left the compensation to the board; rusEFI's default (the HITL Nucleo, the unit tests) is none. On uaEFI
+without a MAP, "Fixed rail pressure" takes the manifold at 101.325 kPa while the barometer is live, so at full
+throttle it adds fuel at altitude: +3.9 % at 2000 m (79.5 kPa), +11.8 % at 7000 m (41.1 kPa). With the MAP the
+full-throttle flow is the reference flow at any altitude, and a closed throttle at sea level (MAP 30 kPa) flows
+11.3 % more, so about 10 % less fuel than before. The Grom 125 unit's regulator is atmosphere-referenced
+(returnless), which is what "Fixed rail pressure" models; the preset now sets it on every board.
+
+Other MAP users checked, unchanged by a live MAP: the boost cut at 300 kPa (the PST 1 reads at most 123.6 kPa
+at 5 V); DFCO is off, and a MAP only inhibits it; `complexWallModel` off; `useFixedBaroCorrFromMap` off (the
+barometer is the board's U107); the check engine light's 0.2 - 4.8 V window covers 0.4 - 4.65 V; MAP averaging
+stays on (rusEFI's default) with its default sampling window, for the bench to tune.
+
+Preset values changed (procedure of 2026-10-28):
+
+| Field | New value | Was |
+|---|---|---|
+| `map.sensor.hwChannel`, DLE-60 on uaEFI | D9 (`MM100_IN_MAP1_ANALOG`) | none |
+| `map.sensor.type`, DLE-60 | Custom | MPX4250 (rusEFI default) |
+| `mapLowValueVoltage` / `map.sensor.lowValue`, DLE-60 | 0.4 V / 10 kPa | rusEFI defaults, unused by MPX4250 |
+| `mapHighValueVoltage` / `map.sensor.highValue`, DLE-60 | 4.65 V / 115 kPa | rusEFI defaults, unused by MPX4250 |
+| `mapErrorDetectionTooHigh`, DLE-60 | 120 kPa | 410 kPa |
+| `injectorCompensationMode`, DLE-60 | Fixed rail pressure | the board's: uaEFI Fixed rail pressure, HITL Nucleo none |
+
+Unchanged: `mapErrorDetectionTooLow` 5 kPa (an open D9, 0 V on its pull-down, reads 0.1 kPa and fails),
+`fuelReferencePressure` 300 kPa, the DLE-120 (no MAP). A stored tune keeps its MAP off until these are set by
+hand in TunerStudio or the preset is re-applied (`set engine_type 106`, which resets the whole tune). On the HITL
+Nucleo (no MAP pin, no barometer) the new compensation mode gives the reference flow: no fuel change. On uaEFI,
+until the sensor is wired, D9 reads 0 V: expect MAP sensor-fault warnings and the check engine light, with the
+compensation as with a failed MAP (the manifold at 101.325 kPa), the fuel as before.
+
+| Change | Content |
+|---|---|
+| coverage | `DleTwin.dle60ManifoldPressure`: on uaEFI's pins no MAP (D9 off, MPX4250, 5 / 410 kPa), no MAP sensor registers, compensation none, the reference flow at any pressure; `dle120UaefiHasNoManifoldPressure` |
+| fix | `setDle60Twin()` sets the PST 1 curve, the 120 kPa limit and "Fixed rail pressure"; `setDle60TwinUaefiPins()` puts the MAP on D9; `defaults.h` included on every board. The tests expect D9, 0.4 V = 10 kPa / 2.525 V = 62.5 kPa / 4.65 V = 115 kPa, 0 V and 5 V invalid, flow 1.0 at 2000 m full throttle, 1.1125 at sea level closed (30 kPa), 0.9629 at 2000 m with the MAP failed |
+
+Validation: coverage - DleTwin 24 / 24 on the old preset; fix - all unit tests 1998 / 1998 (GCC, WSL, 8 jobs).
+No firmware build: the HITL Nucleo variant now includes `defaults.h` in `dle_twin.cpp` unconditionally (CI
+builds it on the push).
+
+Open: the sensor's mount and hose (the user's intake CAD), its wiring on D9 / D3-D4 / D11-D12, the MAP sampling
+window on the bench, the VE tune with the compensation live, and the stored tunes set by hand (the user's call).

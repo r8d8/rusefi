@@ -147,7 +147,7 @@ static void setUaefiBoardPinDefaults() {
 /**
  * Clearwater stage 1.0 on uaEFI: the crank hall on C5 (HALL1), the throttle servo on B10, the hybrid
  * controller's hardwired stop on C9 (BUTTON3), CHT 2 on D1 (AUX1). The user's boards leave U771
- * (MAX9924) and the TLE9201s off; the harness wires no MAP, pedal or analog TPS.
+ * (MAX9924) and the TLE9201s off; the harness wires no pedal or analog TPS, and the MAP to D9.
  */
 TEST(DleTwin, dle60UaefiPins) {
 	EngineTestHelper eth(engine_type_e::DLE_60_TWIN);
@@ -173,10 +173,10 @@ TEST(DleTwin, dle60UaefiPins) {
 	EXPECT_EQ(PI_DEFAULT, engineConfiguration->startStopButtonMode);
 	// CHT 2 on D1
 	EXPECT_EQ(MM100_IN_O2S_ANALOG, engineConfiguration->auxTempSensor1.adcChannel);
-	// No electronic throttle, MAP or pedal
+	// No electronic throttle or pedal; the MAP on D9
 	EXPECT_EQ(DC_None, engineConfiguration->etbFunctions[0]);
 	EXPECT_EQ(DC_None, engineConfiguration->etbFunctions[1]);
-	EXPECT_EQ(EFI_ADC_NONE, engineConfiguration->map.sensor.hwChannel);
+	EXPECT_EQ(MM100_IN_MAP1_ANALOG, engineConfiguration->map.sensor.hwChannel);
 	EXPECT_EQ(EFI_ADC_NONE, engineConfiguration->throttlePedalPositionAdcChannel);
 	EXPECT_EQ(EFI_ADC_NONE, engineConfiguration->throttlePedalPositionSecondAdcChannel);
 }
@@ -192,12 +192,19 @@ static float dleInjectorFlowRatio(float baroKpa, std::optional<float> mapKpa) {
 	return engine->module<InjectorModelPrimary>().unmock().getInjectorFlowRatio();
 }
 
+// The slow MAP's reading of a voltage on D9
+static SensorResult dleMapAtVolts(float volts) {
+	auto slowMap = const_cast<Sensor*>(Sensor::getSensorOfType(SensorType::MapSlow));
+	static_cast<FunctionalSensor*>(slowMap)->postRawValue(volts, getTimeNowNt());
+	return Sensor::get(SensorType::MapSlow);
+}
+
 /**
  * The DLE-60's manifold pressure (clearwater HZ-70: stage 1.0's intake keeps a MAP port after the
- * butterfly). The preset leaves uaEFI's MAP input (D9) off with rusEFI's default curve and limits, and
- * the injector's pressure compensation to the board: rusEFI's default, none, here and on the HITL
- * Nucleo; uaEFI's board defaults choose "Fixed rail pressure", which without a MAP takes the manifold
- * at 101.325 kPa.
+ * butterfly; BOM row 12.5, user decision 2026-12-10): a Bosch PST 1 on uaEFI's MAP input (D9),
+ * 0.4 V = 10 kPa to 4.65 V = 115 kPa, an open input or a short to 5 V a fault. The injector's pressure
+ * compensation is the preset's, "Fixed rail pressure" for the Grom's atmosphere-referenced regulator,
+ * whatever the board chooses: the flow follows manifold vacuum, and a failed MAP drops back to 101.325 kPa.
  */
 TEST(DleTwin, dle60ManifoldPressure) {
 	EngineTestHelper eth(engine_type_e::DLE_60_TWIN);
@@ -206,22 +213,38 @@ TEST(DleTwin, dle60ManifoldPressure) {
 	setDleTwinUaefiPins();
 	setDle60TwinUaefiPins();
 
-	EXPECT_EQ(EFI_ADC_NONE, engineConfiguration->map.sensor.hwChannel);
-	EXPECT_EQ(MT_MPX4250, engineConfiguration->map.sensor.type);
+	EXPECT_EQ(MM100_IN_MAP1_ANALOG, engineConfiguration->map.sensor.hwChannel);
+	EXPECT_EQ(MT_CUSTOM, engineConfiguration->map.sensor.type);
 	EXPECT_NEAR(5, engineConfiguration->mapErrorDetectionTooLow, EPS4D);
-	EXPECT_NEAR(410, engineConfiguration->mapErrorDetectionTooHigh, EPS4D);
+	EXPECT_NEAR(120, engineConfiguration->mapErrorDetectionTooHigh, EPS4D);
 	// The live barometer is the board's (U107), not the MAP at start-up
 	EXPECT_FALSE(engineConfiguration->useFixedBaroCorrFromMap);
 
 	initMap();
-	EXPECT_FALSE(Sensor::hasSensor(SensorType::Map));
+	ASSERT_TRUE(Sensor::hasSensor(SensorType::Map));
+	// The slow MAP alone: no averaged value from an earlier test
+	getMapAvg(0).invalidate();
+	struct Sample { float volts; float kpa; };
+	for (auto sample : {Sample{0.4f, 10}, Sample{2.525f, 62.5f}, Sample{4.65f, 115}}) {
+		SCOPED_TRACE(sample.volts);
+		auto map = dleMapAtVolts(sample.volts);
+		ASSERT_TRUE(map.Valid);
+		EXPECT_NEAR(sample.kpa, map.Value, EPS2D);
+		auto combined = Sensor::get(SensorType::Map);
+		ASSERT_TRUE(combined.Valid);
+		EXPECT_NEAR(sample.kpa, combined.Value, EPS2D);
+	}
+	EXPECT_FALSE(dleMapAtVolts(0).Valid) << "an open input: 0.1 kPa";
+	EXPECT_FALSE(dleMapAtVolts(5).Valid) << "a short to 5 V: 123.6 kPa";
 
-	EXPECT_EQ(ICM_None, engineConfiguration->injectorCompensationMode);
+	EXPECT_EQ(ICM_FixedRailPressure, engineConfiguration->injectorCompensationMode);
 	EXPECT_NEAR(300, engineConfiguration->fuelReferencePressure, EPS4D);
-	// At 2000 m at full throttle and at sea level with the throttle closed: the reference flow
+	// At 2000 m at full throttle: the reference flow
 	EXPECT_NEAR(1, dleInjectorFlowRatio(79.5f, 79.5f), EPS4D);
-	EXPECT_NEAR(1, dleInjectorFlowRatio(101.325f, 30), EPS4D);
-	EXPECT_NEAR(1, dleInjectorFlowRatio(79.5f, std::nullopt), EPS4D);
+	// At sea level with the throttle closed: sqrt((300 + 101.325 - 30) / 300)
+	EXPECT_NEAR(1.1125, dleInjectorFlowRatio(101.325f, 30), 1e-4);
+	// The MAP failed at 2000 m: the manifold taken at 101.325 kPa, sqrt((300 + 79.5 - 101.325) / 300)
+	EXPECT_NEAR(0.9629, dleInjectorFlowRatio(79.5f, std::nullopt), 1e-4);
 }
 
 // The DLE-120 has no MAP: uaEFI's input stays off

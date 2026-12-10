@@ -23,6 +23,8 @@
  *
  * Load: alpha-N (TPS = rusEFI's own servo command), with barometric and IAT correction because the
  * helicopter operates at altitude. A live barometric sensor is needed for alphaNUseBaro to help.
+ * The DLE-60 also reads manifold pressure (setDle60Twin): not as load, but for the injector's pressure
+ * compensation and the logs.
  *
  * CAN: the standard rusEFI verbose broadcast (rusEFI_CAN_verbose.dbc, 11-bit IDs 0x200-0x20B,
  * every 50 ms) is the engine status for the hybrid controller, which forwards it to the autopilot
@@ -48,11 +50,12 @@
 #include "pch.h"
 
 #include "dle_twin.h"
+// setCustomMap (setDle60Twin), setPPSInputs (setDleTwinUaefiPins)
+#include "defaults.h"
 
 #if defined(HW_HELLEN_UAEFI) || EFI_UNIT_TEST
 // uaEFI's MM100_* pins (setDleTwinUaefiPins)
 #include "hellen_meta.h"
-#include "defaults.h"
 #endif
 
 #if EFI_SERVO_THROTTLE
@@ -270,6 +273,20 @@ void setDle60Twin() {
 	// injector of the same fit (Keihin CJR-1780, Koso DB016120) for full power (clearwater HZ-28)
 	engineConfiguration->injector.flow = 80;
 
+	// Stage 1.0's manifold pressure (clearwater BOM row 12.5, user decision 2026-12-10): a Bosch PST 1
+	// (0 261 230 333), 10 - 115 kPa absolute, 0.4 - 4.65 V ratiometric on 5 V (Bosch Motorsport's data),
+	// on a hose from the manifold's port after the butterfly (clearwater HZ-70). Alpha-N still sets the
+	// load; a leak after the butterfly reads as a high MAP for the throttle and rpm
+	setCustomMap(/*lowValue*/ 10, /*mapLowValueVoltage*/ 0.4f, /*highValue*/ 115, /*mapHighValueVoltage*/ 4.65f);
+	// A short to 5 V reads 123.6 kPa: over 120 is a fault. An open input (0 V on D9's pull-down) reads
+	// 0.1 kPa, under rusEFI's 5 kPa. A failed MAP drops out of the compensation below (101.325 kPa)
+	engineConfiguration->mapErrorDetectionTooHigh = 120;
+	// The Grom 125's regulator holds the rail ~3 bar over the atmosphere (returnless, clearwater BOM row
+	// 6), so the injector's pressure drop is the reference + baro - MAP and its flow rises with manifold
+	// vacuum: ~11 % more flow at a closed throttle at sea level, none at full throttle. Set here, not left
+	// to the board: uaEFI's defaults choose the same, rusEFI's (the HITL Nucleo's) none
+	engineConfiguration->injectorCompensationMode = ICM_FixedRailPressure;
+
 	// Stage 1.0 ignition (clearwater, user decision 2026-10-27): a passive single-fire coil per plug
 	// on uaEFI's optional IGBTs (Q7 / Q8 fitted, R20 / R21 removed - check on the delivered board's
 	// revision). Coil 1 on the main output, coil 2 on rusEFI's trailing output at 0 degrees: it
@@ -359,7 +376,8 @@ void setDleTwinUaefiPins() {
 
 	// No electronic throttle (the TLE9201s are not fitted), MAP or pedal: the servo command is TPS1 and
 	// the driver's intent. The board's defaults would drive the H-bridges against the servo, and its
-	// unwired MAP and pedal inputs would read as sensor faults
+	// unwired MAP and pedal inputs would read as sensor faults. The DLE-60 wires a MAP
+	// (setDle60TwinUaefiPins)
 	engineConfiguration->etbFunctions[0] = DC_None;
 	engineConfiguration->etbFunctions[1] = DC_None;
 	engineConfiguration->map.sensor.hwChannel = EFI_ADC_NONE;
@@ -386,6 +404,9 @@ void setDle60TwinUaefiPins() {
 
 	// CHT 2 on D1 (AUX1, a 500k pull-down on the board; the harness adds the 4.7k pull-up to 5 V)
 	engineConfiguration->auxTempSensor1.adcChannel = MM100_IN_O2S_ANALOG;
+
+	// The MAP (Bosch PST 1, setDle60Twin) on D9, the board's MAP input; its 5 V from D3 / D4
+	engineConfiguration->map.sensor.hwChannel = MM100_IN_MAP1_ANALOG;
 }
 #endif // HW_HELLEN_UAEFI || EFI_UNIT_TEST
 
