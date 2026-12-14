@@ -2190,3 +2190,23 @@ builds it on the push).
 
 Open: the sensor's mount and hose (the user's intake CAD), its wiring on D9 / D3-D4 / D11-D12, the MAP sampling
 window on the bench, the VE tune with the compensation live, and the stored tunes set by hand (the user's call).
+
+## 2026-12-14 - Crank halls moved to aft +-15 deg: no DLE preset change
+
+Clearwater's layout moved the crank's two Hall sensors from 30 to 15 deg either side of aft (`hall_angle` 15, the
+user's decision of 2026-12-14). With the crank turning counter-clockwise from above, `hall_crank_1` (to uaEFI) meets
+each tooth 15 deg of crank later and `hall_crank_2` (to the HCU) 15 deg earlier. Design asked for rusEFI's and the
+HCU's trigger offsets to follow. Neither changes:
+
+- `globalTriggerAngleOffset` (`DLE_TRIGGER_ANGLE_BTDC` 90) states where the wheel's gap sits against the sensor at
+  TDC, not where the sensor sits on the airframe. The 36-1 wheel bolts to the pawl carrier, which is keyed to the
+  crank, and no drawing fixes the gap's angle to the key yet. The wheel is to be clocked so that the first tooth after
+  the gap passes `hall_crank_1` 90 deg BTDC; the timing light at the first cranking checks it, as the preset's header
+  comment asks. Had the gap already been fixed against the key for the 30 deg position, the offset would now read 75.
+- The HCU's crank input (hybrid_ctrl `tach_input.c`) measures speed from tooth intervals and finds the gap by their
+  ratio: it has no angle to offset.
+- The HITL plant (clearwater `simulation/hitl`) sends the HCU a copy of the crank signal it sends rusEFI, with the gap
+  at the preset's 90 deg BTDC: there is no hall spacing to change.
+
+No code, test or preset value changed. Open: the gap's clocking in the wheel's drawing, and the timing-light check of
+the 90 deg at the first cranking (already in the bench procedure).
