@@ -292,7 +292,11 @@ struct HybridStatus {
 	uint8_t governorState : 2;
 	// The IAT failed or unconfigured: Sensors1 then sends it as 0 C
 	uint8_t iatInvalid : 1;
-	uint8_t : 5;
+	// REJOIN in the fresh command
+	uint8_t rejoinArmed : 1;
+	// The command is lost and the engine is brought back without it
+	uint8_t rejoining : 1;
+	uint8_t : 3;
 	// ClearReason, 0 = not cut
 	uint8_t fuelCutReason;
 	uint8_t sparkCutReason;
@@ -319,10 +323,12 @@ void populateFrame(HybridStatus& msg) {
 	auto commandState = getHcuEngineCommandListener().get(command, getTimeNowNt());
 	msg.commandState = static_cast<uint8_t>(commandState);
 	msg.feedForwardHeld = commandState == HcuCommandState::Fresh && command.feedForwardHeld;
+	msg.rejoinArmed = commandState == HcuCommandState::Fresh && command.rejoin;
 #endif // HAS_SERVO_THROTTLE_CAN
 	const auto& servo = *engine->module<ServoThrottle>();
 	msg.feedForwardLive = servo.isFeedForwardLive();
 	msg.runUpDone = servo.isRunUpDone();
+	msg.rejoining = servo.isRejoining();
 	msg.governorState = static_cast<uint8_t>(servo.getState());
 	msg.overspeedEntries = servo.getOverspeedEntries() & 0x3;
 	msg.ignitionOn = engine->module<IgnitionController>()->getIgnState();

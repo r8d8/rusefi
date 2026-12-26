@@ -6,21 +6,28 @@
  * 11-bit ID servoThrottleCanId (0x1A0 by default), DLC 8, sent every 10 ms, fields big-endian.
  *   byte 0     bit 0 RUN (1 = run, 0 = stop request), bit 1 GOV_ON (1 = governor on), bit 2 FF_HELD
  *              (1 = FF is not the controller's live request: its own source is lost and it holds the
- *              value), bits 3-7 reserved
+ *              value), bit 3 REJOIN (1 = bring the engine back alone if this command stops, below),
+ *              bits 4-7 reserved
  *   byte 1     bits 0-3 COUNTER (+1 per frame, mod 16), bits 4-7 VERSION = 1
  *   bytes 2-3  TARGET_RPM: engine RPM, 1 rpm/bit, 0 = use servoGovernorTargetRpm
  *   bytes 4-5  FF: throttle feed-forward, 0.01 %/bit, 0..10000
- *   byte 6     reserved
+ *   byte 6     REJOIN_FF: with REJOIN, the autopilot's feed-forward, 0.5 %/bit, 0..200; else 0
  *   byte 7     CRC-8/SAE-J1850 over bytes 0-6
  *
  * A frame counts only with the configured standard ID, DLC 8, a correct CRC, VERSION 1, FF at most
  * 100% and a COUNTER different from the last counted frame's (a stuck sender must not keep the
- * command fresh). The first frame after boot counts. Reserved bits are not checked.
+ * command fresh). The first frame after boot counts. Reserved bits are not checked. A REJOIN_FF
+ * above 100% reads as 100%.
  *
  * The command is fresh while the last counted frame is under PWM_INPUT_TPS_TIMEOUT_MS old. When it
  * is not, ServoThrottle holds the last feed-forward, target and GOV_ON and keeps governing, exactly
  * like a lost pulse request: a lost command never stops the engine. Before the first counted frame
  * the throttle is closed.
+ *
+ * REJOIN (clearwater HZ-92): the aircraft flies on its electric motor alone and the engine idles. If
+ * the command is lost then, the motor has lost its own as well, and holding the idle would leave no
+ * drive at all. With REJOIN in the last counted frame ServoThrottle brings the engine back to
+ * TARGET_RPM instead (servo_throttle.h).
  *
  * Stop: RUN = 0 in HCU_ENGINE_CMD_STOP_FRAMES consecutive counted frames stops the engine
  * (doScheduleStopEngine, StopRequestedReason::CanCommand), and every counted RUN = 0 frame after it
@@ -61,6 +68,9 @@ struct HcuEngineCommand {
 	bool governorOn = false;
 	// FF_HELD: the feed-forward is held by the controller, not its live request
 	bool feedForwardHeld = false;
+	// REJOIN: a lost command brings the engine back to the target, on rejoinFeedForward
+	bool rejoin = false;
+	percent_t rejoinFeedForward = 0;
 };
 
 // Also the servoThrottleCanCommand output channel

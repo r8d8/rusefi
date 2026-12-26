@@ -22,6 +22,14 @@
  * lost link does not hold the engine - and a rotor behind its clutch - at a part throttle. A stopped
  * engine (RPM 0) starts a new run-up.
  *
+ * Engine return (CAN, the frame's REJOIN): the command is lost while the engine idles and the sender
+ * carries the load on another drive, which is lost with it. The throttle then opens fully until RPM
+ * reaches the governor engage window and the governor takes over on the frame's REJOIN_FF, with the
+ * whole throttle range as for any lost request (full throttle held on would carry the engine
+ * through the target). It overrides both the held request and servoThrottleLostRequestIdle. Only for
+ * an engine that turns: RPM 0 ends it until the next fresh command, so an engine that has died or
+ * landed is not cranked into an open throttle. Without a target there is no full throttle.
+ *
  * Modes:
  * - passthrough (governor disabled): command = request.
  * - governor: the request is feed-forward and a PID trim holds servoGovernorTargetRpm. The
@@ -65,10 +73,11 @@ public:
 	// One control step: request (may be invalid), engine RPM (may be invalid), time step. Governor
 	// target and enable from the configuration.
 	void update(SensorResult request, SensorResult rpm, float dtSeconds);
-	// Same with the effective governor target and enable (CAN request source), and whether the
-	// sender holds the feed-forward (FF_HELD)
+	// Same with the effective governor target and enable (CAN request source), whether the sender
+	// holds the feed-forward (FF_HELD), and the feed-forward for the engine return, invalid when the
+	// last command did not ask for one (REJOIN, REJOIN_FF)
 	void update(SensorResult request, SensorResult rpm, float dtSeconds, float governorTargetRpm, bool governorEnabled,
-		bool feedForwardHeld = false);
+		bool feedForwardHeld = false, SensorResult rejoinFeedForward = UnexpectedCode::Unknown);
 
 	// Output pulse width for a throttle position: closedUs at 0%, openUs at 100%
 	static float positionToPulseUs(percent_t position, float closedUs, float openUs);
@@ -108,6 +117,11 @@ public:
 		return m_runUpDone;
 	}
 
+	// The request is lost and the engine is being brought back, or has been, without it (REJOIN)
+	bool isRejoining() const {
+		return m_rejoinState == RejoinState::Accelerating || m_rejoinState == RejoinState::Governing;
+	}
+
 	// The governor's reference: the engagement ramp while it runs, else the target (last step)
 	float getReference() const {
 		return m_reference;
@@ -122,10 +136,26 @@ public:
 	void reset();
 
 private:
+	enum class RejoinState : uint8_t {
+		// Not asked for by the last fresh request, or ended by RPM 0
+		Off,
+		// The request is fresh and asks for it
+		Armed,
+		// Request lost: full throttle up to the governor engage window
+		Accelerating,
+		// The engine has reached the window: REJOIN_FF
+		Governing,
+	};
+
+	void updateRejoin(bool requestValid, bool isSpinning, bool isInEngageWindow, bool isRequested);
+
 	ServoGovernorState governorStep(percent_t feedForward, SensorResult rpm, float dtSeconds, float target,
 		bool feedForwardLive);
 
 	Pid m_pid;
+	// The last request, or the idle a request lost in the run-up drops to
+	percent_t m_heldRequest = 0;
+	// What the governor works from: that, or the engine return's own
 	percent_t m_feedForward = 0;
 	percent_t m_commandPercent = 0;
 	percent_t m_positionPercent = 0;
@@ -138,6 +168,7 @@ private:
 	bool m_ramping = false;
 	float m_reference = 0;
 	uint8_t m_overspeedEntries = 0;
+	RejoinState m_rejoinState = RejoinState::Off;
 	ServoGovernorState m_state = ServoGovernorState::Passthrough;
 };
 

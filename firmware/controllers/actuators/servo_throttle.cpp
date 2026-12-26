@@ -33,6 +33,7 @@ bool isServoThrottleEnabled() {
 
 void ServoThrottle::reset() {
 	m_pid.reset();
+	m_heldRequest = 0;
 	m_feedForward = 0;
 	m_commandPercent = 0;
 	m_positionPercent = 0;
@@ -43,6 +44,7 @@ void ServoThrottle::reset() {
 	m_feedForwardLive = false;
 	m_ramping = false;
 	m_reference = 0;
+	m_rejoinState = RejoinState::Off;
 	m_state = ServoGovernorState::Passthrough;
 }
 
@@ -136,25 +138,51 @@ void ServoThrottle::update(SensorResult request, SensorResult rpm, float dtSecon
 		engineConfiguration->servoGovernorEnabled);
 }
 
+void ServoThrottle::updateRejoin(bool requestValid, bool isSpinning, bool isInEngageWindow, bool isRequested) {
+	if (!isSpinning) {
+		m_rejoinState = RejoinState::Off;
+	} else if (requestValid) {
+		m_rejoinState = isRequested ? RejoinState::Armed : RejoinState::Off;
+	} else if (m_rejoinState == RejoinState::Armed || m_rejoinState == RejoinState::Accelerating) {
+		// Once reached, the governor holds the target alone, however far RPM drops under it
+		m_rejoinState = isInEngageWindow ? RejoinState::Governing : RejoinState::Accelerating;
+	}
+}
+
 void ServoThrottle::update(SensorResult request, SensorResult rpm, float dtSeconds, float governorTargetRpm, bool governorEnabled,
-		bool feedForwardHeld) {
+		bool feedForwardHeld, SensorResult rejoinFeedForward) {
+	bool isSpinning = rpm && rpm.Value > 0;
+	bool isInEngageWindow = isSpinning && governorTargetRpm > 0
+		&& rpm.Value >= governorTargetRpm - engineConfiguration->servoGovernorEngageWindow;
+
 	// The run-up ends once RPM first reaches the governor engage window, whether or not the governor
 	// is on; a stopped engine starts a new one
-	if (!rpm || rpm.Value <= 0) {
+	if (!isSpinning) {
 		m_runUpDone = false;
-	} else if (governorTargetRpm > 0 && rpm.Value >= governorTargetRpm - engineConfiguration->servoGovernorEngageWindow) {
+	} else if (isInEngageWindow) {
 		m_runUpDone = true;
 	}
 
+	updateRejoin(request.Valid, isSpinning, isInEngageWindow || governorTargetRpm <= 0, rejoinFeedForward.Valid);
+
 	m_requestValid = request.Valid;
 	if (request) {
-		m_feedForward = request.Value;
-	} else if (!m_runUpDone && engineConfiguration->servoThrottleLostRequestIdle > 0) {
+		m_heldRequest = request.Value;
+	} else if (!isRejoining() && !m_runUpDone && engineConfiguration->servoThrottleLostRequestIdle > 0) {
 		// Lost in the run-up: idle, not the last part throttle, which would hold the engine and the
 		// rotor at whatever speed they had reached. Never raises the throttle.
-		m_feedForward = std::min(m_feedForward, (percent_t)engineConfiguration->servoThrottleLostRequestIdle);
+		m_heldRequest = std::min(m_heldRequest, (percent_t)engineConfiguration->servoThrottleLostRequestIdle);
 	}
 	// else: hold the last request
+
+	if (m_rejoinState == RejoinState::Accelerating) {
+		m_feedForward = POSITION_FULLY_OPEN;
+	} else if (m_rejoinState == RejoinState::Governing) {
+		// Never under servoGovernorMinRequest, where the governor would let go of the engine
+		m_feedForward = std::max(rejoinFeedForward.value_or(0), (percent_t)engineConfiguration->servoGovernorMinRequest);
+	} else {
+		m_feedForward = m_heldRequest;
+	}
 
 	bool feedForwardLive = request.Valid && !feedForwardHeld;
 	ServoGovernorState previous = m_state;
@@ -216,8 +244,11 @@ void ServoThrottle::onFastCallback() {
 			? SensorResult(command.feedForward)
 			: SensorResult(UnexpectedCode::Timeout);
 		float target = command.targetRpm > 0 ? command.targetRpm : engineConfiguration->servoGovernorTargetRpm;
+		SensorResult rejoinFeedForward = command.rejoin
+			? SensorResult(command.rejoinFeedForward)
+			: SensorResult(UnexpectedCode::Unknown);
 		update(request, rpm, dtSeconds, target, engineConfiguration->servoGovernorEnabled && command.governorOn,
-			canState == HcuCommandState::Fresh && command.feedForwardHeld);
+			canState == HcuCommandState::Fresh && command.feedForwardHeld, rejoinFeedForward);
 	} else {
 		update(getPwmInputTps().get(), rpm, dtSeconds);
 	}

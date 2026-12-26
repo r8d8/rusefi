@@ -429,37 +429,216 @@ TEST_F(ServoThrottleCan, lostCommandAfterRunUpHolds) {
 	EXPECT_NEAR(50, engine->outputChannels.servoThrottleRequest, EPS4D) << "feed-forward held";
 }
 
-// Byte 0 bit 3 (reserved) with byte 6: the hybrid controller flies on the electric motor alone and
-// keeps the engine idling. When its command is lost then, the motor stops too, and the held 12 % is
-// under servoGovernorMinRequest: the governor stays off and the engine idles to the ground
-// (clearwater HZ-92).
-TEST_F(ServoThrottleCan, lostCommandInElectricFlight) {
-	engineConfiguration->servoGovernorMinRequest = 20;
-	engineConfiguration->servoThrottleLostRequestIdle = 12;
-	Sensor::setMockValue(SensorType::Rpm, 6000);
-	send(runCmd(5000, 6000, true));
-	servo().onFastCallback();
-	ASSERT_TRUE(servo().isRunUpDone());
+// ---- REJOIN: the engine's return without the controller (clearwater HZ-92) ----
 
-	auto frame = makeFrame(runCmd(1200, 6000, true), counter++);
-	frame.data8[0] |= 0x04 | 0x08;
-	frame.data8[6] = 100;
-	frame.data8[7] = hcuEngineCmdCrc(frame.data8, 7);
-	Sensor::setMockValue(SensorType::Rpm, 1800);
-	receive(frame);
-	servo().onFastCallback();
-	ASSERT_EQ(ServoGovernorState::Following, servo().getState());
-	ASSERT_NEAR(12, servo().getCommandPercent(), EPS4D);
+// The hybrid controller flies on the electric motor alone and keeps the engine idling: a 12 % held
+// feed-forward, with REJOIN (byte 0 bit 3) and the autopilot's own feed-forward in byte 6. When the
+// command is lost the motor has lost its own as well.
+class ServoThrottleRejoin : public ServoThrottleCan {
+protected:
+	void SetUp() override {
+		ServoThrottleCan::SetUp();
+		engineConfiguration->servoGovernorMinRequest = 20;
+		engineConfiguration->servoThrottleLostRequestIdle = 12;
+	}
 
-	eth.moveTimeForwardMs(PWM_INPUT_TPS_TIMEOUT_MS + 1);
-	servo().onFastCallback();
+	void sendElectric(uint8_t rejoinFeedForward, uint16_t targetRpm = 6000, bool governorOn = true) {
+		auto frame = makeFrame(runCmd(1200, targetRpm, governorOn), counter++);
+		frame.data8[0] |= 0x04 | 0x08;
+		frame.data8[6] = rejoinFeedForward;
+		frame.data8[7] = hcuEngineCmdCrc(frame.data8, 7);
+		receive(frame);
+	}
+
+	void step(float rpm) {
+		Sensor::setMockValue(SensorType::Rpm, rpm);
+		servo().onFastCallback();
+	}
+
+	// Governed flight, then electric flight at 1800 rpm
+	void flyElectric(uint8_t rejoinFeedForward) {
+		send(runCmd(5000, 6000, true));
+		step(6000);
+		ASSERT_TRUE(servo().isRunUpDone());
+		sendElectric(rejoinFeedForward);
+		step(1800);
+		ASSERT_EQ(ServoGovernorState::Following, servo().getState());
+		ASSERT_NEAR(12, servo().getCommandPercent(), EPS4D);
+	}
+
+	void loseCommand() {
+		eth.moveTimeForwardMs(PWM_INPUT_TPS_TIMEOUT_MS + 1);
+	}
+};
+
+TEST_F(ServoThrottleRejoin, bitAndFeedForwardAreDecoded) {
+	send(runCmd(4700, 6000, true));
+	HcuEngineCommand command;
+	lastCommand(command);
+	EXPECT_FALSE(command.rejoin);
+	EXPECT_NEAR(0, command.rejoinFeedForward, EPS4D);
+
+	sendElectric(111);
+	lastCommand(command);
+	EXPECT_TRUE(command.rejoin);
+	EXPECT_NEAR(55.5, command.rejoinFeedForward, EPS4D);
+	EXPECT_NEAR(12, command.feedForward, EPS4D);
+
+	sendElectric(255);
+	lastCommand(command);
+	EXPECT_NEAR(100, command.rejoinFeedForward, EPS4D);
+}
+
+// Holding the idle left the engine under servoGovernorMinRequest, idling to the ground
+TEST_F(ServoThrottleRejoin, lostCommandInElectricFlight) {
+	flyElectric(100);
+
+	// Fresh to the timeout: idling
+	eth.moveTimeForwardMs(PWM_INPUT_TPS_TIMEOUT_MS - 1);
+	step(1800);
+	EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D);
+	EXPECT_FALSE(servo().isRejoining());
+
+	// Lost: full throttle up to the engage window (300 rpm)
+	eth.moveTimeForwardMs(2);
+	step(1800);
 	EXPECT_EQ((uint8_t)HcuCommandState::Held, engine->outputChannels.servoThrottleCanCommand);
+	EXPECT_TRUE(servo().isRejoining());
 	EXPECT_EQ(ServoGovernorState::Following, servo().getState());
-	EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D) << "idle";
+	EXPECT_NEAR(100, servo().getCommandPercent(), EPS4D);
+	step(5699);
+	EXPECT_NEAR(100, servo().getCommandPercent(), EPS4D);
 
-	eth.moveTimeForwardMs(5000);
-	servo().onFastCallback();
-	EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D) << "still idle";
+	// In the window the governor engages on the autopilot's feed-forward: P = 0.01 * 300 = 3 %,
+	// I = 0.02 * 0.005 * 300 = 0.03 %
+	step(5700);
+	EXPECT_EQ(ServoGovernorState::Governing, servo().getState());
+	EXPECT_NEAR(50, engine->outputChannels.servoThrottleRequest, EPS4D);
+	EXPECT_NEAR(53.03, servo().getCommandPercent(), 1e-3);
+
+	// It holds the target alone, with the whole throttle range, also far under the window again
+	for (int i = 0; i < 2000; i++) {
+		step(4000);
+	}
+	EXPECT_EQ(ServoGovernorState::Governing, servo().getState());
+	EXPECT_NEAR(50, engine->outputChannels.servoThrottleRequest, EPS4D);
+	EXPECT_NEAR(100, servo().getCommandPercent(), EPS4D);
+	EXPECT_TRUE(servo().isRejoining());
+	EXPECT_FALSE(isEngineStopRequested());
+}
+
+// The controller back (a restart, or the bus): its command, whatever it is
+TEST_F(ServoThrottleRejoin, freshCommandEndsIt) {
+	flyElectric(100);
+	loseCommand();
+	step(3000);
+	ASSERT_NEAR(100, servo().getCommandPercent(), EPS4D);
+
+	sendElectric(100);
+	step(3000);
+	EXPECT_FALSE(servo().isRejoining());
+	EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D) << "idle again";
+
+	loseCommand();
+	step(5800);
+	ASSERT_TRUE(servo().isRejoining());
+	ASSERT_EQ(ServoGovernorState::Governing, servo().getState());
+	send(runCmd(4000, 6000, true));
+	step(6000);
+	EXPECT_FALSE(servo().isRejoining());
+	EXPECT_TRUE(servo().isFeedForwardLive());
+	EXPECT_NEAR(40, servo().getCommandPercent(), EPS4D);
+
+	// Lost again without REJOIN: held as ever
+	loseCommand();
+	step(3000);
+	EXPECT_FALSE(servo().isRejoining());
+	EXPECT_NEAR(40, engine->outputChannels.servoThrottleRequest, EPS4D);
+}
+
+// After a restart in flight the run-up is not done, and a lost command drops to the idle
+// (lostCommandInRunUpDropsToIdle): not with REJOIN
+TEST_F(ServoThrottleRejoin, overridesTheRunUpsIdle) {
+	step(0);
+	sendElectric(100);
+	step(1800);
+	ASSERT_FALSE(servo().isRunUpDone());
+	loseCommand();
+	step(1800);
+	EXPECT_NEAR(100, servo().getCommandPercent(), EPS4D);
+}
+
+// An engine that stops ends it until the next fresh command: a start by hand, or on the ground after
+// the controller has died, must not meet an open throttle
+TEST_F(ServoThrottleRejoin, stoppedEngineEndsIt) {
+	for (int idle : { 12, 0 }) {
+		engineConfiguration->servoThrottleLostRequestIdle = static_cast<uint8_t>(idle);
+		flyElectric(100);
+		loseCommand();
+		step(1800);
+		ASSERT_NEAR(100, servo().getCommandPercent(), EPS4D);
+		step(0);
+		EXPECT_FALSE(servo().isRejoining());
+		EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D) << "the last request, the idle";
+		step(1200);
+		EXPECT_FALSE(servo().isRejoining());
+		EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D);
+	}
+
+	// Lost with the engine already stopped
+	sendElectric(100);
+	step(0);
+	loseCommand();
+	step(0);
+	EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D);
+	step(1200);
+	EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D);
+}
+
+// Never under servoGovernorMinRequest, where the governor would let go of the engine
+TEST_F(ServoThrottleRejoin, feedForwardKeepsTheGovernorOn) {
+	flyElectric(20);
+	loseCommand();
+	step(1800);
+	EXPECT_NEAR(100, servo().getCommandPercent(), EPS4D);
+	step(6000);
+	EXPECT_EQ(ServoGovernorState::Governing, servo().getState());
+	EXPECT_NEAR(20, engine->outputChannels.servoThrottleRequest, EPS4D) << "not REJOIN_FF's 10 %";
+}
+
+// Without a target there is no speed to stop at: no full throttle. Without the governor the
+// feed-forward passes through once the engine is in the window.
+TEST_F(ServoThrottleRejoin, withoutATargetOrTheGovernor) {
+	engineConfiguration->servoGovernorTargetRpm = 0;
+	step(1800);
+	sendElectric(100, /*targetRpm*/0);
+	step(1800);
+	loseCommand();
+	step(1800);
+	EXPECT_NEAR(50, servo().getCommandPercent(), EPS4D);
+
+	sendElectric(100, 6000, /*governorOn*/false);
+	step(1800);
+	loseCommand();
+	step(1800);
+	EXPECT_NEAR(100, servo().getCommandPercent(), EPS4D);
+	step(5700);
+	EXPECT_EQ(ServoGovernorState::Passthrough, servo().getState());
+	EXPECT_NEAR(50, servo().getCommandPercent(), EPS4D);
+}
+
+// The overspeed limit stays above it all
+TEST_F(ServoThrottleRejoin, overspeedClosesTheThrottle) {
+	engineConfiguration->servoThrottleOverspeedRpm = 7000;
+	flyElectric(100);
+	loseCommand();
+	step(1800);
+	step(7001);
+	EXPECT_EQ(ServoGovernorState::Overspeed, servo().getState());
+	EXPECT_NEAR(0, servo().getCommandPercent(), EPS4D);
+	step(5900);
+	EXPECT_EQ(ServoGovernorState::Governing, servo().getState());
+	EXPECT_GT(servo().getCommandPercent(), 50);
 }
 
 // ---- RUN = 0: engine stop ----

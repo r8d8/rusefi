@@ -66,6 +66,8 @@ void HcuEngineCommandListener::decodeFrame(const CANRxFrame& frame, efitick_t no
 	received.targetRpm = (payload[2] << 8) | payload[3];
 	received.governorOn = (payload[0] & 0x02) != 0;
 	received.feedForwardHeld = (payload[0] & 0x04) != 0;
+	received.rejoin = (payload[0] & 0x08) != 0;
+	received.rejoinFeedForward = std::min(payload[6] / 2.0f, (percent_t)POSITION_FULLY_OPEN);
 
 	{
 		chibios_rt::CriticalSectionLocker csl;

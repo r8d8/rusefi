@@ -672,6 +672,24 @@ TEST(DleTwin, hybridStatusFrame) {
 	EXPECT_EQ(0x01 | 0x04 | 0x10 | 0x20, verboseFrames.at(0x20C)[4]);
 	EXPECT_EQ(static_cast<int>(ServoGovernorState::Governing), verboseFrames.at(0x20C)[5]);
 
+	// REJOIN in the fresh command (byte 5 bit 3); the command lost with it, the engine brought back
+	// without it (bit 4)
+	frame.data8[0] |= 0x08;
+	frame.data8[1]++;
+	frame.data8[6] = 100;
+	frame.data8[7] = hcuEngineCmdCrc(frame.data8, 7);
+	getHcuEngineCommandListener().processFrame(/*busIndex*/0, frame, getTimeNowNt());
+	engine->module<ServoThrottle>()->update(47, 7650, 0.005f, 7650, true, /*feedForwardHeld*/ true,
+		/*rejoinFeedForward*/ 50);
+	captureVerboseBroadcast();
+	EXPECT_EQ(static_cast<int>(ServoGovernorState::Governing) | 0x08, verboseFrames.at(0x20C)[5]);
+	eth.moveTimeForwardMs(150);
+	engine->module<ServoThrottle>()->update(UnexpectedCode::Timeout, 7650, 0.005f, 7650, true, false, 50);
+	captureVerboseBroadcast();
+	EXPECT_EQ(2, verboseFrames.at(0x20C)[4] & 0x03) << "held";
+	EXPECT_EQ(static_cast<int>(ServoGovernorState::Governing) | 0x10, verboseFrames.at(0x20C)[5]);
+	engine->module<ServoThrottle>()->update(47, 7650, 0.005f, 7650, true);
+
 	// Injection disabled in the settings: the fuel cut reason
 	engineConfiguration->isInjectionEnabled = false;
 	engine->module<LimpManager>()->updateState(7650, getTimeNowNt());

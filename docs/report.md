@@ -2210,3 +2210,44 @@ HCU's trigger offsets to follow. Neither changes:
 
 No code, test or preset value changed. Open: the gap's clocking in the wheel's drawing, and the timing-light check of
 the 90 deg at the first cranking (already in the bench procedure).
+
+## 2026-12-26 - Servo throttle: the engine's return when the hybrid controller's command stops in electric flight
+
+Clearwater HZ-92, user decision 2026-12-26. In electric flight the hybrid controller (HCU) flies on the assist motor
+and holds the engine at idle through HCU_ENGINE_CMD. The motor's current command leaves the HCU over the same CAN bus,
+so whatever stops one stops both: a dead HCU, a broken or shorted bus. rusEFI then held the 12 % idle, which is under
+`servoGovernorMinRequest`, so the governor stayed off and the engine idled to the ground.
+
+HCU_ENGINE_CMD now carries the way out beforehand, in bits that were reserved (VERSION stays 1):
+
+- byte 0 bit 3 `REJOIN`: if this command stops, bring the engine back to TARGET_RPM without it;
+- byte 6 `REJOIN_FF`: the autopilot's own feed-forward, 0.5 %/bit, above 200 read as 100 %.
+
+With `REJOIN` in the last counted frame, a command 100 ms old opens the throttle fully until RPM is within
+`servoGovernorEngageWindow` of the target; there the governor takes over on `REJOIN_FF` (never under
+`servoGovernorMinRequest`), with the whole trim range and the engagement ramp, as for any lost request. Decisions:
+
+- Full throttle only up to the window: held on, it carried the engine 2 points further through the target in
+  clearwater's simulation. The form was flown there before it was written here (the power CAN lost in a 72 m hover: the
+  engine drives after 1.17 s and the aircraft flies on after 23 m; without it 10.1 m/s into the ground).
+- It comes before the held request and before `servoThrottleLostRequestIdle`: after a restart in flight the run-up is not
+  done, and the idle would win.
+- RPM 0 ends it until the next fresh frame, and the request held is then the idle again, not the full throttle: an engine
+  that has died, or stands on the ground with the HCU dead, must not be started into an open throttle.
+- Without a target there is no speed to stop at, so no full throttle. The overspeed limit stays above it all.
+- No configuration field: the sender decides, and an HCU without the bit gets the old behaviour.
+
+| Change | Content |
+|---|---|
+| coverage (7997a583e05) | `ServoThrottleCan.lostCommandInElectricFlight`: with bit 3 and byte 6 sent, the lost command leaves the throttle at 12 % for good |
+| fix | `servo_throttle_can.*` decodes both; `ServoThrottle::updateRejoin()`; `HybridStatus` (0x20C) byte 5 bit 3 = REJOIN in the fresh command, bit 4 = the engine being brought back, with the DBC; the test moved to `ServoThrottleRejoin` with seven more, `DleTwin.hybridStatusFrame` extended |
+
+Validation: coverage - the servo throttle and DLE suites on the old code, 74 / 74 with the new test. Fix - all unit
+tests 2006 / 2006 (GCC 13, WSL). Firmware (local GCC 14.2, clean builds): uaEFI F4 flash0 646860 B of 736 KB (646676
+on 2026-11-22), HITL Nucleo F429 510632 B of 768 KB, no new warning. Not run on hardware, nor against an HCU.
+
+Bench: with this and an HCU that sends the bit, pulling the CAN plug or the HCU's supply in electric flight runs the
+engine up to its governed speed. Stop it with RUN = 0 or the key input first.
+
+No DLE preset value changed. Open: a step from idle to full throttle on the real engine, cold and warm (fuel transient,
+the clutch's engagement), and the bus pulled on clearwater's bench.
