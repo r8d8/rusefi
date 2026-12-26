@@ -429,6 +429,39 @@ TEST_F(ServoThrottleCan, lostCommandAfterRunUpHolds) {
 	EXPECT_NEAR(50, engine->outputChannels.servoThrottleRequest, EPS4D) << "feed-forward held";
 }
 
+// Byte 0 bit 3 (reserved) with byte 6: the hybrid controller flies on the electric motor alone and
+// keeps the engine idling. When its command is lost then, the motor stops too, and the held 12 % is
+// under servoGovernorMinRequest: the governor stays off and the engine idles to the ground
+// (clearwater HZ-92).
+TEST_F(ServoThrottleCan, lostCommandInElectricFlight) {
+	engineConfiguration->servoGovernorMinRequest = 20;
+	engineConfiguration->servoThrottleLostRequestIdle = 12;
+	Sensor::setMockValue(SensorType::Rpm, 6000);
+	send(runCmd(5000, 6000, true));
+	servo().onFastCallback();
+	ASSERT_TRUE(servo().isRunUpDone());
+
+	auto frame = makeFrame(runCmd(1200, 6000, true), counter++);
+	frame.data8[0] |= 0x04 | 0x08;
+	frame.data8[6] = 100;
+	frame.data8[7] = hcuEngineCmdCrc(frame.data8, 7);
+	Sensor::setMockValue(SensorType::Rpm, 1800);
+	receive(frame);
+	servo().onFastCallback();
+	ASSERT_EQ(ServoGovernorState::Following, servo().getState());
+	ASSERT_NEAR(12, servo().getCommandPercent(), EPS4D);
+
+	eth.moveTimeForwardMs(PWM_INPUT_TPS_TIMEOUT_MS + 1);
+	servo().onFastCallback();
+	EXPECT_EQ((uint8_t)HcuCommandState::Held, engine->outputChannels.servoThrottleCanCommand);
+	EXPECT_EQ(ServoGovernorState::Following, servo().getState());
+	EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D) << "idle";
+
+	eth.moveTimeForwardMs(5000);
+	servo().onFastCallback();
+	EXPECT_NEAR(12, servo().getCommandPercent(), EPS4D) << "still idle";
+}
+
 // ---- RUN = 0: engine stop ----
 
 TEST_F(ServoThrottleCan, stopAfterThreeConsecutiveRunZeroFrames) {
